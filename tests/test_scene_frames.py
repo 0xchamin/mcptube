@@ -196,6 +196,31 @@ class TestDownloadVideo:
             extractor._download_video("abc123", tmp_path)
 
 
+class TestLiveStreams:
+    @pytest.mark.parametrize("status", ["is_live", "is_upcoming"])
+    def test_rejected_before_download(self, extractor, tmp_path, status):
+        """Uses the real yt-dlp filter handling; only the network lookup is faked."""
+        info = {
+            "id": "abc123", "title": "t", "extractor": "youtube", "extractor_key": "Youtube",
+            "live_status": status,
+            "formats": [{
+                "format_id": "1", "url": "https://stream.example.com/v.mp4", "ext": "mp4",
+                "height": 480, "vcodec": "avc1", "acodec": "none", "protocol": "https",
+            }],
+        }
+
+        def lookup(ydl, url, download):
+            return ydl.process_ie_result(info, download=download)
+
+        with (
+            patch("mcptube.ingestion.scene_frames.yt_dlp.YoutubeDL.extract_info", lookup),
+            patch("mcptube.ingestion.scene_frames.yt_dlp.YoutubeDL.dl") as dl,
+            pytest.raises(SceneFrameError, match="Live or upcoming"),
+        ):
+            extractor._download_video("abc123", tmp_path)
+        dl.assert_not_called()
+
+
 class TestExtractWithFfmpeg:
     @patch("mcptube.ingestion.scene_frames.subprocess.run")
     def test_successful_extraction(self, mock_run, extractor, output_dir):

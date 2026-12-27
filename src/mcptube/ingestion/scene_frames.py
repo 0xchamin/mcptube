@@ -37,6 +37,7 @@ class SceneFrameExtractor:
     _FFMPEG_TIMEOUT = 300  # seconds
     _DOWNLOAD_TIMEOUT = 600  # seconds, across all attempts
     _DOWNLOAD_ATTEMPTS = 3
+    _MAX_DOWNLOAD_BYTES = 1024**3  # about 16 hours of 480p
     # Frames need no audio, and YouTube often has no combined stream.
     # 480p keeps the temporary download small; H.264 is the fastest to decode.
     _FORMAT = (
@@ -109,6 +110,11 @@ class SceneFrameExtractor:
                     f"Video download timed out after {self._DOWNLOAD_TIMEOUT}s: {video_id}"
                 )
 
+        def reject_live(info: dict, *, incomplete: bool = False) -> None:
+            # A live stream has no end, so it would download until the deadline or beyond.
+            if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming"):
+                raise SceneFrameError(f"Live or upcoming streams are not supported: {video_id}")
+
         ydl_opts = {
             "quiet": True,
             "no_warnings": True,
@@ -117,6 +123,8 @@ class SceneFrameExtractor:
             "outtmpl": str(dest_dir / "video.%(ext)s"),
             "socket_timeout": 30,
             "progress_hooks": [check_deadline],
+            "match_filter": reject_live,
+            "max_filesize": self._MAX_DOWNLOAD_BYTES,
             "logger": logger,
         }
         for attempt in range(1, self._DOWNLOAD_ATTEMPTS + 1):
@@ -135,7 +143,7 @@ class SceneFrameExtractor:
                 raise SceneFrameError(f"Failed to download video: {e}") from e
 
         if not path.exists():
-            raise SceneFrameError(f"Download produced no file for: {video_id}")
+            raise SceneFrameError(f"Download produced no file (it may exceed the size limit): {video_id}")
         return path
 
     def _extract_with_ffmpeg(
