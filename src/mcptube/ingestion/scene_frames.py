@@ -2,6 +2,8 @@
 
 import logging
 import subprocess
+import tempfile
+import time
 from pathlib import Path
 
 import yt_dlp
@@ -31,7 +33,16 @@ class SceneFrameExtractor:
 
     _DEFAULT_THRESHOLD = 0.4
     _MAX_FRAMES = 50  # safety cap
-    _SCALE_WIDTH = 1280
+    _MAX_WIDTH = 1280
+    _FFMPEG_TIMEOUT = 300  # seconds
+    _DOWNLOAD_TIMEOUT = 600  # seconds, across all attempts
+    _DOWNLOAD_ATTEMPTS = 3
+    # Frames need no audio, and YouTube often has no combined stream.
+    # 480p keeps the temporary download small; H.264 is the fastest to decode.
+    _FORMAT = (
+        "bestvideo[height<=480][vcodec^=avc1][protocol=https]"
+        "/bestvideo[ext=mp4][height<=480]/bestvideo[height<=480]/best[height<=480]"
+    )
 
     def __init__(self, threshold: float | None = None) -> None:
         """Initialize scene frame extractor.
@@ -70,51 +81,81 @@ class SceneFrameExtractor:
             logger.info("Scene frames cache hit: %d frames for %s", len(cached), video_id)
             return cached[:max_frames]
 
-        # Resolve direct stream URL
-        stream_url = self._resolve_stream_url(video_id)
-
-        # Extract frames via ffmpeg scene filter
-        frames = self._extract_with_ffmpeg(stream_url, output_dir, max_frames)
+        # Scene detection reads the whole video, and YouTube throttles direct
+        # streaming to about real time, so work from a temporary local copy.
+        # The copy is deleted when the block exits, including on errors.
+        self._clear_frames(output_dir)  # leftovers from an interrupted run
+        try:
+            with tempfile.TemporaryDirectory(prefix="mcptube_") as tmp:
+                video_path = self._download_video(video_id, Path(tmp))
+                frames = self._extract_with_ffmpeg(video_path, output_dir, max_frames)
+        except BaseException as e:
+            self._clear_frames(output_dir)
+            if isinstance(e, OSError):  # e.g. disk full
+                raise SceneFrameError(f"Scene extraction failed: {e}") from e
+            raise
 
         logger.info("Extracted %d scene-change frames for %s", len(frames), video_id)
         return frames
 
-    def _resolve_stream_url(self, video_id: str) -> str:
-        """Resolve a direct stream URL from a YouTube video ID."""
+    def _download_video(self, video_id: str, dest_dir: Path) -> Path:
+        """Download a low-resolution, video-only copy into dest_dir."""
         url = f"https://www.youtube.com/watch?v={video_id}"
+        deadline = time.monotonic() + self._DOWNLOAD_TIMEOUT
+
+        def check_deadline(_progress: dict) -> None:
+            if time.monotonic() > deadline:
+                raise SceneFrameError(
+                    f"Video download timed out after {self._DOWNLOAD_TIMEOUT}s: {video_id}"
+                )
+
         ydl_opts = {
             "quiet": True,
             "no_warnings": True,
-            "format": "best[ext=mp4]/best",
-            "skip_download": True,
+            "noprogress": True,
+            "format": self._FORMAT,
+            "outtmpl": str(dest_dir / "video.%(ext)s"),
+            "socket_timeout": 30,
+            "progress_hooks": [check_deadline],
+            "logger": logger,
         }
-        try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-                if info is None:
-                    raise SceneFrameError(f"yt-dlp returned no info for: {video_id}")
-                stream_url = info.get("url")
-                if not stream_url:
-                    raise SceneFrameError(f"No stream URL resolved for: {video_id}")
-                return stream_url
-        except yt_dlp.utils.DownloadError as e:
-            raise SceneFrameError(f"Failed to resolve stream URL: {e}") from e
+        for attempt in range(1, self._DOWNLOAD_ATTEMPTS + 1):
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                    if info is None:
+                        raise SceneFrameError(f"yt-dlp returned no info for: {video_id}")
+                    path = Path(ydl.prepare_filename(info))
+                break
+            except yt_dlp.utils.DownloadError as e:
+                # YouTube intermittently rejects a stream URL; a fresh one usually works.
+                if "403" in str(e) and attempt < self._DOWNLOAD_ATTEMPTS:
+                    logger.info("Download refused (403), retrying: %s", video_id)
+                    continue
+                raise SceneFrameError(f"Failed to download video: {e}") from e
+
+        if not path.exists():
+            raise SceneFrameError(f"Download produced no file for: {video_id}")
+        return path
 
     def _extract_with_ffmpeg(
-        self, stream_url: str, output_dir: Path, max_frames: int
+        self, video_path: Path, output_dir: Path, max_frames: int
     ) -> list[dict]:
         """Use ffmpeg scene filter to extract key frames."""
         output_pattern = str(output_dir / "scene_%04d.jpg")
 
         # ffmpeg command:
-        # -vf "select='gt(scene,T)',scale=W:-1" — detect scene changes, scale down
-        # -vsync vfr — variable frame rate (only output selected frames)
+        # -vf "select='gt(scene,T)',scale='min(W,iw)':-1" — detect scene changes, scale down
+        # -fps_mode vfr — variable frame rate (only output selected frames)
         # -frame_pts 1 — write PTS as frame number (for timestamp recovery)
         cmd = [
             "ffmpeg",
-            "-i", stream_url,
-            "-vf", f"select='gt(scene,{self._threshold})',scale={self._SCALE_WIDTH}:-1,showinfo",
-            "-vsync", "vfr",
+            "-hide_banner",
+            "-i", str(video_path),
+            "-vf",
+            f"select='gt(scene,{self._threshold})',"
+            f"scale='min({self._MAX_WIDTH},iw)':-1,showinfo",
+            "-fps_mode", "vfr",
             "-frames:v", str(max_frames),
             "-q:v", "2",
             "-y",
@@ -126,14 +167,14 @@ class SceneFrameExtractor:
                 cmd,
                 capture_output=True,
                 text=True,
-                timeout=120,
+                timeout=self._FFMPEG_TIMEOUT,
             )
 
             if result.returncode != 0:
                 # ffmpeg may return non-zero but still produce frames
                 if not any(output_dir.glob("scene_*.jpg")):
                     raise SceneFrameError(
-                        f"ffmpeg failed (code {result.returncode}): {result.stderr[:300]}"
+                        f"ffmpeg failed (code {result.returncode}): {result.stderr[-300:]}"
                     )
 
         except subprocess.TimeoutExpired:
@@ -217,6 +258,12 @@ class SceneFrameExtractor:
         ]
         meta_path = output_dir / "metadata.json"
         meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    @staticmethod
+    def _clear_frames(output_dir: Path) -> None:
+        """Remove incomplete scene frames so they can't mix with a later run."""
+        for path in output_dir.glob("scene_*.jpg"):
+            path.unlink(missing_ok=True)
 
     @staticmethod
     def _output_dir(video_id: str) -> Path:

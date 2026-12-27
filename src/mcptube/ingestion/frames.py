@@ -1,6 +1,7 @@
 """Frame extraction from YouTube videos via yt-dlp + ffmpeg."""
 
 import logging
+import re
 import subprocess
 from pathlib import Path
 
@@ -15,6 +16,10 @@ class FrameExtractionError(Exception):
     """Raised when frame extraction fails."""
 
 
+class _StreamRefusedError(FrameExtractionError):
+    """Raised when YouTube rejects a stream URL with HTTP 403."""
+
+
 class FrameExtractor:
     """Extracts individual frames from YouTube videos.
 
@@ -22,6 +27,8 @@ class FrameExtractor:
     YouTube page URLs directly), then ffmpeg to seek and extract
     a single frame. Frames are cached on disk to avoid re-extraction.
     """
+
+    _ATTEMPTS = 3
 
     def extract_frame(self, video_id: str, timestamp: float) -> Path:
         """Extract a single frame at the given timestamp.
@@ -42,11 +49,18 @@ class FrameExtractor:
             logger.info("Frame cache hit: %s", cache_path)
             return cache_path
 
-        # Resolve direct stream URL via yt-dlp
-        stream_url = self._resolve_stream_url(video_id)
-
-        # Extract frame via ffmpeg
-        self._extract_with_ffmpeg(stream_url, timestamp, cache_path)
+        # YouTube intermittently rejects a stream URL; a fresh one usually works.
+        for attempt in range(1, self._ATTEMPTS + 1):
+            stream_url = self._resolve_stream_url(video_id)
+            try:
+                self._extract_with_ffmpeg(stream_url, timestamp, cache_path)
+                break
+            except _StreamRefusedError as e:
+                if attempt == self._ATTEMPTS:
+                    raise FrameExtractionError(
+                        f"YouTube refused the video stream {attempt} times: {e}"
+                    ) from e
+                logger.info("Stream refused (403), retrying: %s", video_id)
 
         return cache_path
 
@@ -56,7 +70,8 @@ class FrameExtractor:
         ydl_opts = {
             "quiet": True,
             "no_warnings": True,
-            "format": "best[ext=mp4]/best",
+            # Frames need no audio, and YouTube often has no combined stream.
+            "format": "bestvideo[ext=mp4]/best[ext=mp4]/bestvideo/best",
             "skip_download": True,
         }
         try:
@@ -77,6 +92,7 @@ class FrameExtractor:
 
         cmd = [
             "ffmpeg",
+            "-hide_banner",
             "-ss", str(timestamp),
             "-i", stream_url,
             "-frames:v", "1",
@@ -93,9 +109,12 @@ class FrameExtractor:
                 timeout=30,
             )
             if result.returncode != 0 or not output.exists():
-                raise FrameExtractionError(
-                    f"ffmpeg failed (code {result.returncode}): {result.stderr[:200]}"
-                )
+                output.unlink(missing_ok=True)  # never cache a broken frame
+                # The cause is at the end; drop the long signed stream URLs.
+                stderr = re.sub(r"https?://\S+", "<stream url>", result.stderr).strip()
+                refused = re.search(r"HTTP error 403|403 Forbidden", stderr)
+                error = _StreamRefusedError if refused else FrameExtractionError
+                raise error(f"ffmpeg failed (code {result.returncode}): {stderr[-300:]}")
             logger.info("Frame extracted: %s", output)
         except subprocess.TimeoutExpired:
             raise FrameExtractionError(f"ffmpeg timed out extracting frame at {timestamp}s")

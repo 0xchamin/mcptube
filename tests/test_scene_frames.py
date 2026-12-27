@@ -1,9 +1,13 @@
 """Tests for scene-change frame extraction via ffmpeg."""
 
 import json
+import shutil
+import subprocess
 import pytest
 from unittest.mock import MagicMock, patch
 from pathlib import Path
+
+from yt_dlp.utils import DownloadError
 
 from mcptube.ingestion.scene_frames import SceneFrameError, SceneFrameExtractor
 
@@ -130,39 +134,66 @@ class TestOutputDir:
         assert path == tmp_path / "frames" / "abc123_scenes"
 
 
-class TestResolveStreamUrl:
-    @patch("mcptube.ingestion.scene_frames.yt_dlp.YoutubeDL")
-    def test_successful_resolve(self, mock_ydl_class, extractor):
-        mock_ydl = MagicMock()
-        mock_ydl.__enter__ = MagicMock(return_value=mock_ydl)
-        mock_ydl.__exit__ = MagicMock(return_value=False)
-        mock_ydl.extract_info.return_value = {"url": "https://stream.example.com/video.mp4"}
-        mock_ydl_class.return_value = mock_ydl
+def _mock_ydl(mock_ydl_class, path, side_effect=None, info=None):
+    ydl = mock_ydl_class.return_value
+    ydl.__enter__.return_value = ydl
+    ydl.__exit__.return_value = False
+    ydl.extract_info.side_effect = side_effect
+    ydl.extract_info.return_value = info
+    ydl.prepare_filename.return_value = str(path)
+    return ydl
 
-        url = extractor._resolve_stream_url("abc123")
-        assert url == "https://stream.example.com/video.mp4"
 
-    @patch("mcptube.ingestion.scene_frames.yt_dlp.YoutubeDL")
-    def test_resolve_no_info(self, mock_ydl_class, extractor):
-        mock_ydl = MagicMock()
-        mock_ydl.__enter__ = MagicMock(return_value=mock_ydl)
-        mock_ydl.__exit__ = MagicMock(return_value=False)
-        mock_ydl.extract_info.return_value = None
-        mock_ydl_class.return_value = mock_ydl
+@patch("mcptube.ingestion.scene_frames.yt_dlp.YoutubeDL", new_callable=MagicMock)
+class TestDownloadVideo:
+    def test_successful_download(self, mock_ydl_class, extractor, tmp_path):
+        video = tmp_path / "video.mp4"
+        video.write_bytes(b"x")
+        ydl = _mock_ydl(mock_ydl_class, video, info={"id": "abc123"})
+        assert extractor._download_video("abc123", tmp_path) == video
+        assert ydl.extract_info.call_args.kwargs["download"] is True
 
+    def test_no_info(self, mock_ydl_class, extractor, tmp_path):
+        _mock_ydl(mock_ydl_class, tmp_path / "video.mp4", info=None)
         with pytest.raises(SceneFrameError, match="no info"):
-            extractor._resolve_stream_url("abc123")
+            extractor._download_video("abc123", tmp_path)
 
-    @patch("mcptube.ingestion.scene_frames.yt_dlp.YoutubeDL")
-    def test_resolve_no_stream_url(self, mock_ydl_class, extractor):
-        mock_ydl = MagicMock()
-        mock_ydl.__enter__ = MagicMock(return_value=mock_ydl)
-        mock_ydl.__exit__ = MagicMock(return_value=False)
-        mock_ydl.extract_info.return_value = {"url": None}
-        mock_ydl_class.return_value = mock_ydl
+    def test_missing_file(self, mock_ydl_class, extractor, tmp_path):
+        _mock_ydl(mock_ydl_class, tmp_path / "video.mp4", info={"id": "abc123"})
+        with pytest.raises(SceneFrameError, match="no file"):
+            extractor._download_video("abc123", tmp_path)
 
-        with pytest.raises(SceneFrameError, match="No stream URL"):
-            extractor._resolve_stream_url("abc123")
+    def test_retries_on_403(self, mock_ydl_class, extractor, tmp_path):
+        video = tmp_path / "video.mp4"
+        video.write_bytes(b"x")
+        refused = DownloadError("HTTP Error 403: Forbidden")
+        ydl = _mock_ydl(mock_ydl_class, video, side_effect=[refused, {"id": "abc123"}])
+        assert extractor._download_video("abc123", tmp_path) == video
+        assert ydl.extract_info.call_count == 2
+
+    def test_gives_up_after_repeated_403(self, mock_ydl_class, extractor, tmp_path):
+        refused = DownloadError("HTTP Error 403: Forbidden")
+        ydl = _mock_ydl(mock_ydl_class, tmp_path / "video.mp4", side_effect=refused)
+        with pytest.raises(SceneFrameError, match="Failed to download"):
+            extractor._download_video("abc123", tmp_path)
+        assert ydl.extract_info.call_count == 3
+
+    def test_other_errors_are_not_retried(self, mock_ydl_class, extractor, tmp_path):
+        gone = DownloadError("Video unavailable")
+        ydl = _mock_ydl(mock_ydl_class, tmp_path / "video.mp4", side_effect=gone)
+        with pytest.raises(SceneFrameError, match="unavailable"):
+            extractor._download_video("abc123", tmp_path)
+        assert ydl.extract_info.call_count == 1
+
+    def test_download_timeout(self, mock_ydl_class, extractor, tmp_path):
+        extractor._DOWNLOAD_TIMEOUT = -1
+
+        def extract(url, download):
+            mock_ydl_class.call_args.args[0]["progress_hooks"][0]({"status": "downloading"})
+
+        _mock_ydl(mock_ydl_class, tmp_path / "video.mp4", side_effect=extract)
+        with pytest.raises(SceneFrameError, match="timed out"):
+            extractor._download_video("abc123", tmp_path)
 
 
 class TestExtractWithFfmpeg:
@@ -180,7 +211,7 @@ class TestExtractWithFfmpeg:
             ),
         )
 
-        frames = extractor._extract_with_ffmpeg("https://stream.example.com/v.mp4", output_dir, 50)
+        frames = extractor._extract_with_ffmpeg(Path("video.mp4"), output_dir, 50)
         assert len(frames) == 2
         assert frames[0]["timestamp"] == 5.0
         assert frames[1]["timestamp"] == 20.0
@@ -189,20 +220,20 @@ class TestExtractWithFfmpeg:
     def test_ffmpeg_failure_no_frames(self, mock_run, extractor, output_dir):
         mock_run.return_value = MagicMock(returncode=1, stderr="Error: invalid input")
         with pytest.raises(SceneFrameError, match="ffmpeg failed"):
-            extractor._extract_with_ffmpeg("https://stream.example.com/v.mp4", output_dir, 50)
+            extractor._extract_with_ffmpeg(Path("video.mp4"), output_dir, 50)
 
     @patch("mcptube.ingestion.scene_frames.subprocess.run")
     def test_ffmpeg_timeout(self, mock_run, extractor, output_dir):
         import subprocess
         mock_run.side_effect = subprocess.TimeoutExpired(cmd="ffmpeg", timeout=120)
         with pytest.raises(SceneFrameError, match="timed out"):
-            extractor._extract_with_ffmpeg("https://stream.example.com/v.mp4", output_dir, 50)
+            extractor._extract_with_ffmpeg(Path("video.mp4"), output_dir, 50)
 
     @patch("mcptube.ingestion.scene_frames.subprocess.run")
     def test_ffmpeg_not_found(self, mock_run, extractor, output_dir):
         mock_run.side_effect = FileNotFoundError()
         with pytest.raises(SceneFrameError, match="ffmpeg not found"):
-            extractor._extract_with_ffmpeg("https://stream.example.com/v.mp4", output_dir, 50)
+            extractor._extract_with_ffmpeg(Path("video.mp4"), output_dir, 50)
 
     @patch("mcptube.ingestion.scene_frames.subprocess.run")
     def test_ffmpeg_nonzero_but_frames_produced(self, mock_run, extractor, output_dir):
@@ -212,7 +243,7 @@ class TestExtractWithFfmpeg:
             returncode=1,
             stderr="[Parsed_showinfo_2 @ 0x1] n:0 pts:0 pts_time:3.000 pos:0\n",
         )
-        frames = extractor._extract_with_ffmpeg("https://stream.example.com/v.mp4", output_dir, 50)
+        frames = extractor._extract_with_ffmpeg(Path("video.mp4"), output_dir, 50)
         assert len(frames) == 1
 
 
@@ -228,3 +259,85 @@ class TestExtractSceneFrames:
         mock_dir.return_value = output_dir
         frames = extractor.extract_scene_frames("abc123", max_frames=2)
         assert len(frames) == 2
+
+    @pytest.mark.parametrize("fails", [False, True])
+    @patch.object(SceneFrameExtractor, "_output_dir")
+    def test_temporary_download_is_deleted(self, mock_dir, extractor, output_dir, fails):
+        mock_dir.return_value = output_dir
+        seen = []
+
+        def download(video_id, dest_dir):
+            path = dest_dir / "video.mp4"
+            path.write_bytes(b"x")
+            seen.append(path)
+            return path
+
+        extract = MagicMock(return_value=[])
+        if fails:
+            extract.side_effect = SceneFrameError("ffmpeg failed")
+        with (
+            patch.object(extractor, "_download_video", side_effect=download),
+            patch.object(extractor, "_extract_with_ffmpeg", extract),
+        ):
+            if fails:
+                with pytest.raises(SceneFrameError):
+                    extractor.extract_scene_frames("abc123")
+            else:
+                extractor.extract_scene_frames("abc123")
+        assert seen and not seen[0].parent.exists()
+
+    @patch.object(SceneFrameExtractor, "_output_dir")
+    def test_failure_removes_partial_frames(self, mock_dir, extractor, output_dir):
+        mock_dir.return_value = output_dir
+
+        def partial(video_path, out, max_frames):
+            (out / "scene_0001.jpg").write_bytes(b"x")
+            raise SceneFrameError("ffmpeg timed out")
+
+        with (
+            patch.object(extractor, "_download_video"),
+            patch.object(extractor, "_extract_with_ffmpeg", side_effect=partial),
+            pytest.raises(SceneFrameError, match="timed out"),
+        ):
+            extractor.extract_scene_frames("abc123")
+        assert list(output_dir.iterdir()) == []
+
+    @patch.object(SceneFrameExtractor, "_output_dir")
+    def test_disk_error_is_reported(self, mock_dir, extractor, output_dir):
+        mock_dir.return_value = output_dir
+        with (
+            patch.object(extractor, "_download_video", side_effect=OSError("No space left")),
+            pytest.raises(SceneFrameError, match="No space left"),
+        ):
+            extractor.extract_scene_frames("abc123")
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+class TestRealFfmpeg:
+    """Runs the real ffmpeg command on a generated clip; needs no network."""
+
+    def test_extracts_scene_changes(self, extractor, tmp_path):
+        def download(video_id, dest_dir):
+            path = dest_dir / "video.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg", "-v", "error",
+                    "-f", "lavfi", "-i", "color=black:s=320x240:d=1",
+                    "-f", "lavfi", "-i", "color=white:s=320x240:d=1",
+                    "-filter_complex", "[0][1]concat=n=2",
+                    str(path),
+                ],
+                check=True,
+            )
+            return path
+
+        out = tmp_path / "abc123_scenes"
+        with (
+            patch.object(SceneFrameExtractor, "_output_dir", return_value=out),
+            patch.object(extractor, "_download_video", side_effect=download),
+        ):
+            frames = extractor.extract_scene_frames("abc123")
+        assert len(frames) == 1
+        assert frames[0]["timestamp"] == pytest.approx(1.0, abs=0.1)
+        assert frames[0]["path"].read_bytes().startswith(b"\xff\xd8")
+        assert not list(out.glob("*.mp4"))
