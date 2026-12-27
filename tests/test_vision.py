@@ -161,16 +161,16 @@ class TestDescribeBatch:
         assert results[0].description == "Desc 0"
 
     @patch("mcptube.ingestion.vision.litellm.completion")
-    def test_batch_fewer_descriptions_than_frames(self, mock_completion, describer, many_fake_frames):
+    def test_batch_count_mismatch_describes_each_frame(self, mock_completion, describer, many_fake_frames):
+        """A short reply doesn't say which frame it skipped, so none of it can be trusted."""
         import json
-        descriptions = ["Only three", "descriptions", "here"]
-        mock_completion.return_value = MagicMock(
-            choices=[MagicMock(message=MagicMock(content=json.dumps(descriptions)))]
-        )
+        replies = [json.dumps(["Only three", "descriptions", "here"])]
+        replies += [f"Frame {i}" for i in range(8)]
+        mock_completion.side_effect = [
+            MagicMock(choices=[MagicMock(message=MagicMock(content=r))]) for r in replies
+        ]
         results = describer._describe_batch(many_fake_frames)
-        assert len(results) == 8
-        assert results[0].description == "Only three"
-        assert results[3].description == "(description unavailable)"
+        assert [r.description for r in results] == [f"Frame {i}" for i in range(8)]
 
     @patch.object(VisionDescriber, "_describe_individually")
     @patch("mcptube.ingestion.vision.litellm.completion")
@@ -186,6 +186,12 @@ class TestDescribeBatch:
 
 
 class TestRouting:
+    def test_many_frames_are_split_into_bounded_batches(self, describer):
+        frames = [{"path": Path(f"{i}.jpg"), "timestamp": float(i), "index": i} for i in range(45)]
+        with patch.object(describer, "_describe_batch", side_effect=lambda chunk: chunk) as batch:
+            assert describer.describe_frames(frames) == frames
+        assert [len(c.args[0]) for c in batch.call_args_list] == [20, 20, 5]
+
     @patch.object(VisionDescriber, "_describe_individually")
     def test_small_batch_uses_individual(self, mock_individual, describer, fake_frames):
         mock_individual.return_value = [

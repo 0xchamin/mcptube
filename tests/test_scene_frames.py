@@ -93,6 +93,61 @@ class TestParseShowinfoTimestamps:
         assert abs(ts[1] - 15.0) < 0.001
 
 
+class TestParseDuration:
+    def test_parses_hours_minutes_seconds(self):
+        stderr = "  Duration: 01:02:03.50, start: 0.000000, bitrate: 142 kb/s\n"
+        assert SceneFrameExtractor._parse_duration(stderr) == 3723.5
+
+    def test_unknown_duration(self):
+        assert SceneFrameExtractor._parse_duration("  Duration: N/A, start: 0\n") == 0.0
+
+
+class TestSelectEvenly:
+    """Even distribution of the frame budget across the runtime (issue #11)."""
+
+    def test_under_budget_returns_everything(self):
+        cands = [1.0, 2.0, 3.0]
+        assert SceneFrameExtractor._select_evenly(cands, 50, 100.0) == cands
+
+    def test_never_exceeds_budget(self):
+        cands = [float(i) for i in range(500)]
+        sel = SceneFrameExtractor._select_evenly(cands, 50, 500.0)
+        assert len(sel) == 50
+
+    def test_only_returns_real_candidates(self):
+        cands = [i * 3.7 for i in range(400)]
+        sel = SceneFrameExtractor._select_evenly(cands, 50, 1480.0)
+        assert set(sel).issubset(set(cands))
+
+    def test_result_is_sorted_and_unique(self):
+        cands = [i * 0.5 for i in range(600)]
+        sel = SceneFrameExtractor._select_evenly(cands, 50, 300.0)
+        assert sel == sorted(sel)
+        assert len(set(sel)) == len(sel)
+
+    def test_spreads_past_a_front_loaded_cluster(self):
+        """The failure in issue #11: an intro that eats the whole budget."""
+        # 200 scene changes in the first 20s, then 30 spread over 1000s.
+        cands = [i * 0.1 for i in range(200)] + [20.0 + i * 32.0 for i in range(30)]
+        sel = SceneFrameExtractor._select_evenly(cands, 50, 1000.0)
+        # first-N would have stopped at 4.9s; this must reach the end.
+        assert sel[-1] > 900.0
+        # and must not spend the whole budget on the intro.
+        assert sum(1 for t in sel if t < 20.0) < 50
+
+    def test_unknown_duration_falls_back_to_positional_spacing(self):
+        cands = [float(i) for i in range(300)]
+        sel = SceneFrameExtractor._select_evenly(cands, 50, 0.0)
+        assert len(sel) == 50
+        assert sel == sorted(sel)
+
+    def test_backfills_when_buckets_are_empty(self):
+        """All candidates in one bucket still spends the full budget."""
+        cands = [i * 0.001 for i in range(500)]
+        sel = SceneFrameExtractor._select_evenly(cands, 50, 1000.0)
+        assert len(sel) == 50
+
+
 class TestCaching:
     def test_load_cached_frames(self, extractor, output_dir, cached_frames):
         loaded = extractor._load_cached(output_dir)
@@ -366,3 +421,25 @@ class TestRealFfmpeg:
         assert frames[0]["timestamp"] == pytest.approx(1.0, abs=0.1)
         assert frames[0]["path"].read_bytes().startswith(b"\xff\xd8")
         assert not list(out.glob("*.mp4"))
+
+    def test_frames_reach_the_end_when_scenes_exceed_the_cap(self, extractor, tmp_path):
+        """Quick cuts early on must not use up the cap and hide the late scenes."""
+        video = tmp_path / "video.mp4"
+        # Black/white flips every 0.2s for 2s, then every 2s until 10s.
+        flips = "if(lt(T,2),mod(floor(T*5+0.01),2),mod(floor(T/2+0.01),2))"
+        subprocess.run(
+            [
+                "ffmpeg", "-v", "error",
+                "-f", "lavfi", "-i", "color=black:s=64x64:r=10:d=10",
+                "-vf", f"geq=lum='255*{flips}':cb=128:cr=128",
+                str(video),
+            ],
+            check=True,
+        )
+        out = tmp_path / "out"
+        out.mkdir()
+        frames = extractor._extract_with_ffmpeg(video, out, 5)
+        assert len(frames) == 5
+        assert frames[-1]["timestamp"] == pytest.approx(8.0, abs=0.2)
+        assert [f["path"].name for f in frames] == [f"scene_{n:04d}.jpg" for n in range(1, 6)]
+        assert all(f["path"].read_bytes().startswith(b"\xff\xd8") for f in frames)

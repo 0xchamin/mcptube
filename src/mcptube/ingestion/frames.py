@@ -95,6 +95,8 @@ class FrameExtractor:
             "-hide_banner",
             "-ss", str(timestamp),
             "-i", stream_url,
+            # Some ffmpeg builds refuse to write limited-range YUV as JPEG.
+            "-vf", "format=yuvj420p",
             "-frames:v", "1",
             "-q:v", "2",
             "-y",

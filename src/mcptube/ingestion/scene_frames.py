@@ -1,6 +1,7 @@
 """Scene-change frame extraction from YouTube videos via ffmpeg."""
 
 import logging
+import re
 import subprocess
 import tempfile
 import time
@@ -34,7 +35,7 @@ class SceneFrameExtractor:
     _DEFAULT_THRESHOLD = 0.4
     _MAX_FRAMES = 50  # safety cap
     _MAX_WIDTH = 1280
-    _FFMPEG_TIMEOUT = 300  # seconds
+    _FFMPEG_TIMEOUT = 300  # seconds, across all ffmpeg runs
     _DOWNLOAD_TIMEOUT = 600  # seconds, across all attempts
     _DOWNLOAD_ATTEMPTS = 3
     _MAX_DOWNLOAD_BYTES = 1024**3  # about 16 hours of 480p
@@ -149,66 +150,146 @@ class SceneFrameExtractor:
     def _extract_with_ffmpeg(
         self, video_path: Path, output_dir: Path, max_frames: int
     ) -> list[dict]:
-        """Use ffmpeg scene filter to extract key frames."""
-        output_pattern = str(output_dir / "scene_%04d.jpg")
+        """Find every scene change, then save an evenly spread subset as JPEGs.
 
-        # ffmpeg command:
-        # -vf "select='gt(scene,T)',scale='min(W,iw)':-1" — detect scene changes, scale down
-        # -fps_mode vfr — variable frame rate (only output selected frames)
-        # -frame_pts 1 — write PTS as frame number (for timestamp recovery)
-        cmd = [
-            "ffmpeg",
-            "-hide_banner",
-            "-i", str(video_path),
-            "-vf",
-            f"select='gt(scene,{self._threshold})',"
-            f"scale='min({self._MAX_WIDTH},iw)':-1,showinfo",
-            "-fps_mode", "vfr",
-            "-frames:v", str(max_frames),
-            "-q:v", "2",
-            "-y",
-            output_pattern,
-        ]
+        Capping a single pass with -frames:v would stop at the first max_frames
+        scene changes and silently leave the rest of the video unseen.
+        """
+        deadline = time.monotonic() + self._FFMPEG_TIMEOUT
+        candidates, duration = self._detect_scenes(video_path, deadline)
+        selected = self._select_evenly(candidates, max_frames, duration)
+        if len(selected) < len(candidates):
+            logger.info("Keeping %d of %d scene changes", len(selected), len(candidates))
 
-        try:
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=self._FFMPEG_TIMEOUT,
-            )
-
-            if result.returncode != 0:
-                # ffmpeg may return non-zero but still produce frames
-                if not any(output_dir.glob("scene_*.jpg")):
-                    raise SceneFrameError(
-                        f"ffmpeg failed (code {result.returncode}): {result.stderr[-300:]}"
-                    )
-
-        except subprocess.TimeoutExpired:
-            raise SceneFrameError("ffmpeg timed out during scene detection")
-        except FileNotFoundError:
-            raise SceneFrameError(
-                "ffmpeg not found. Install it: https://ffmpeg.org/download.html"
-            )
-
-        # Parse timestamps from ffmpeg showinfo output
-        timestamps = self._parse_showinfo_timestamps(result.stderr)
-
-        # Build frame list
         frames = []
-        for i, path in enumerate(sorted(output_dir.glob("scene_*.jpg"))):
-            timestamp = timestamps[i] if i < len(timestamps) else 0.0
-            frames.append({
-                "path": path,
-                "timestamp": timestamp,
-                "index": i,
-            })
+        for number, timestamp in enumerate(selected, start=1):
+            path = output_dir / f"scene_{number:04d}.jpg"
+            # -ss before -i seeks to the nearest keyframe, then decodes forward.
+            result = self._run_ffmpeg(
+                [
+                    "-ss", f"{timestamp:.3f}",
+                    "-i", str(video_path),
+                    "-vf",
+                    # Some ffmpeg builds refuse to write limited-range YUV as JPEG.
+                    f"scale='min({self._MAX_WIDTH},iw)':-1,format=yuvj420p",
+                    "-frames:v", "1",
+                    "-q:v", "2",
+                    "-y",
+                    str(path),
+                ],
+                deadline,
+            )
+            if path.exists() and path.stat().st_size > 0:
+                frames.append({"path": path, "timestamp": timestamp, "index": len(frames)})
+            else:
+                path.unlink(missing_ok=True)
+                logger.warning(
+                    "ffmpeg wrote no frame at %.2fs: %s", timestamp, result.stderr[-300:]
+                )
+
+        if selected and not frames:
+            raise SceneFrameError(
+                f"ffmpeg wrote none of {len(selected)} frames: {result.stderr[-300:]}"
+            )
 
         # Save timestamp metadata for cache
         self._save_metadata(output_dir, frames)
 
         return frames
+
+    def _detect_scenes(self, video_path: Path, deadline: float) -> tuple[list[float], float]:
+        """Return all scene-change timestamps and the video duration (0.0 if unknown)."""
+        result = self._run_ffmpeg(
+            [
+                "-i", str(video_path),
+                "-vf", f"select='gt(scene,{self._threshold})',showinfo",
+                "-fps_mode", "vfr",
+                "-an",
+                "-f", "null", "-",
+            ],
+            deadline,
+        )
+        timestamps = sorted(set(self._parse_showinfo_timestamps(result.stderr)))
+        # ffmpeg may return non-zero but still find scene changes
+        if result.returncode != 0 and not timestamps:
+            raise SceneFrameError(
+                f"ffmpeg failed (code {result.returncode}): {result.stderr[-300:]}"
+            )
+        return timestamps, self._parse_duration(result.stderr)
+
+    @staticmethod
+    def _run_ffmpeg(args: list[str], deadline: float) -> subprocess.CompletedProcess:
+        """Run ffmpeg, stopping it at the deadline (a time.monotonic() value)."""
+        try:
+            return subprocess.run(
+                ["ffmpeg", "-hide_banner", *args],
+                capture_output=True,
+                text=True,
+                timeout=max(deadline - time.monotonic(), 0.1),
+            )
+        except subprocess.TimeoutExpired:
+            raise SceneFrameError("ffmpeg timed out during scene extraction")
+        except FileNotFoundError:
+            raise SceneFrameError(
+                "ffmpeg not found. Install it: https://ffmpeg.org/download.html"
+            )
+
+    @staticmethod
+    def _parse_duration(stderr: str) -> float:
+        """Parse the input duration in seconds from ffmpeg output, or 0.0."""
+        match = re.search(r"Duration: (\d+):(\d+):([\d.]+)", stderr)
+        if not match:
+            return 0.0
+        hours, minutes, seconds = match.groups()
+        return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
+    @staticmethod
+    def _select_evenly(
+        candidates: list[float], max_frames: int, duration: float
+    ) -> list[float]:
+        """Pick at most max_frames timestamps spread across the whole runtime.
+
+        Scene changes cluster: intros, animated transitions and busy passages can
+        burn the entire budget in the first minute, so keeping the first N is
+        systematically biased towards the start of the video (issue #11).
+
+        Instead the runtime is divided into max_frames equal buckets and the
+        earliest candidate in each is taken, so every stretch of the video gets
+        representation. Buckets containing no scene change leave budget unspent;
+        the remainder is backfilled with whichever leftover candidates sit
+        furthest from an already-chosen timestamp, so the extra frames add new
+        coverage instead of piling up next to an existing one.
+        """
+        if len(candidates) <= max_frames:
+            return list(candidates)
+
+        if duration <= 0:
+            # No usable duration — fall back to even spacing by position.
+            step = len(candidates) / max_frames
+            return [candidates[int(i * step)] for i in range(max_frames)]
+
+        bucket_width = duration / max_frames
+        earliest_per_bucket: dict[int, float] = {}
+        for ts in candidates:
+            bucket = min(int(ts / bucket_width), max_frames - 1)
+            if bucket not in earliest_per_bucket:
+                earliest_per_bucket[bucket] = ts
+
+        selected = sorted(earliest_per_bucket.values())
+        if len(selected) >= max_frames:
+            return selected[:max_frames]
+
+        taken = set(selected)
+        leftovers = [ts for ts in candidates if ts not in taken]
+        while leftovers and len(selected) < max_frames:
+            furthest = max(
+                leftovers,
+                key=lambda ts: min(abs(ts - s) for s in selected),
+            )
+            leftovers.remove(furthest)
+            selected.append(furthest)
+            selected.sort()
+        return selected
 
     @staticmethod
     def _parse_showinfo_timestamps(stderr: str) -> list[float]:
@@ -217,8 +298,6 @@ class SceneFrameExtractor:
         showinfo outputs lines like:
             [Parsed_showinfo_2 ...] n: 0 pts: 12345 pts_time:1.234 ...
         """
-        import re
-
         timestamps = []
         pattern = re.compile(r"pts_time:\s*([\d.]+)")
         for line in stderr.split("\n"):
